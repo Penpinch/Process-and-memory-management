@@ -5,10 +5,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <stdarg.h>
 
 #include "../headers/terminal.h"
 
 #define KEY_POLL_MS 20
+
+// Filled blocks: background color with black text (readable on any terminal theme).
+#define BG_RUNNING "\033[48;5;226m\033[30m"
+#define BG_WAITING "\033[48;5;208m\033[30m"
+#define BG_HOLE    "\033[48;5;33m\033[30m"
+
+#define FILLED_BLOCKS 1  // 1: blocks are filled rectangles; 0: only the brackets are colored
 
 // Key presses and pauses
 #ifdef _WIN32
@@ -25,11 +33,22 @@
         #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
     #endif
     
-    static void terminalEnableAnsi(void){
+    // true if the console understands ANSI escape sequences (colors, cursor movement)
+    static bool terminalEnableAnsi(void){
         HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
         DWORD mode = 0;
-        if(h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode)){
-            SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        if(h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)){ return false; } // output redirected
+        if(mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING){ return true; }
+        return SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+    }
+
+    static void terminalSize(int *cols, int *rows){
+        CONSOLE_SCREEN_BUFFER_INFO info;
+        *cols = 0;
+        *rows = 0;
+        if(GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)){
+            *cols = info.srWindow.Right - info.srWindow.Left + 1;
+            *rows = info.srWindow.Bottom - info.srWindow.Top + 1;
         }
     }
 #else
@@ -37,19 +56,17 @@
     #include <termios.h>
     #include <fcntl.h>
     #include <signal.h>
+    #include <sys/ioctl.h>
 
     #define SLEEP_MS(ms) usleep((useconds_t)(ms) * 1000)
 
     static struct termios g_orig_termios;
-    static int  g_orig_flags = -1;
     static bool g_raw_active = false;
     static int  g_peek = -1;
 
     static void terminalDisableRawMode(){
         if(!g_raw_active){ return; }
         tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
-
-        if(g_orig_flags != -1){ fcntl(STDIN_FILENO, F_SETFL, g_orig_flags); }
         g_raw_active = false;
     }
 
@@ -65,12 +82,9 @@
 
         struct termios raw = g_orig_termios;
         raw.c_lflag &= (tcflag_t)~(ICANON | ECHO);
-        raw.c_cc[VMIN]  = 0;
-        raw.c_cc[VTIME] = 0;
+        raw.c_cc[VMIN]  = 0;  // read() returns at once when there is no key (no O_NONBLOCK:
+        raw.c_cc[VTIME] = 0;  // stdin and stdout share the file description, stdout would become non-blocking too)
         if(tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0){ return; }
-
-        g_orig_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
-        if(g_orig_flags != -1){ fcntl(STDIN_FILENO, F_SETFL, g_orig_flags | O_NONBLOCK); }
 
         g_raw_active = true;
         atexit(terminalDisableRawMode);
@@ -94,8 +108,22 @@
         }
         return (int)ch;
     }
-    
-    static void terminalEnableAnsi(void){}
+
+    // true if stdout is a real terminal that understands ANSI escape sequences
+    static bool terminalEnableAnsi(void){
+        const char *term = getenv("TERM");
+        return isatty(STDOUT_FILENO) && term != NULL && strcmp(term, "dumb") != 0;
+    }
+
+    static void terminalSize(int *cols, int *rows){
+        struct winsize ws;
+        *cols = 0;
+        *rows = 0;
+        if(ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0){
+            *cols = ws.ws_col;
+            *rows = ws.ws_row;
+        }
+    }
 #endif
 
 const char *resultToString(SchedulerResults sch_results){
@@ -110,88 +138,444 @@ const char *resultToString(SchedulerResults sch_results){
 
 // Data visualization
 
-void printMemory(const Memory *m){
-    for(int i = 0; i < m->block_count; i++){
-        if(m->blocks[i].process == NULL){
-            printf("[0,%d,0]", m->blocks[i].size);
-        } else {
-            printf("[%d,%d,%d]", m->blocks[i].process->pid, m->blocks[i].size, m->blocks[i].process->remaining_time);
+#define COLOR_RUNNING "\033[1;38;5;226m"  // yellow
+#define COLOR_WAITING "\033[1;38;5;208m"  // orange
+#define COLOR_HOLE    "\033[1;38;5;33m"   // blue
+#define COLOR_PAUSED  "\033[1;92m"        // bright green
+#define COLOR_RESET   "\033[0m"
+
+// Filled blocks: background color with black text (readable on any terminal theme).
+#define BG_RUNNING "\033[48;5;226m\033[30m"
+#define BG_WAITING "\033[48;5;208m\033[30m"
+#define BG_HOLE    "\033[48;5;33m\033[30m"
+
+#define FILLED_BLOCKS 1  // 1: blocks are filled rectangles; 0: only the brackets are colored
+
+#define MEMORY_MAX_ROWS 4   // rows of blocks drawn per memory (keeps the screen height bounded)
+#define QUEUE_MAX_ROWS 2
+#define FRAME_MIN_LINES 21  // lines of a frame when every memory view and the queue use a single row
+#define REFRESH_MIN_ROWS (FRAME_MIN_LINES + 5) // smaller windows keep scrolling: an in-place frame would not fit
+#define INNER_MIN 52        // columns available inside the window frame
+#define INNER_MAX 114
+#define BOX_WIDTH 35        // keys box, borders included
+#define PAUSED_WIDTH 6      // "PAUSED"
+
+typedef enum { STYLE_RUNNING, STYLE_WAITING, STYLE_HOLE } BlockStyle;
+
+static char *g_buf = NULL;     // the whole frame is built here and written in one go
+static size_t g_len = 0, g_cap = 0;
+static char g_line[8192];      // the line being written (it gets its borders when it is closed)
+static size_t g_line_len = 0;
+static bool g_ansi = false;    // the terminal understands ANSI escape sequences
+static bool g_refresh = false; // this frame redraws in place instead of scrolling
+static int g_inner = 75;       // columns inside the frame; the frame itself is g_inner + 4 wide
+static int g_memory_rows = MEMORY_MAX_ROWS; // rows of blocks allowed per memory view in this frame
+static int g_queue_rows = QUEUE_MAX_ROWS;
+static int g_sections = 0;
+static int g_rows = 0;         // rows written in this frame, borders included
+static int g_term_rows = 0;
+static int g_paused_col = 1;   // 1-based column where "PAUSED" is written
+
+// --- frame buffer (raw: no borders added)
+
+static void rawAppend(const char *fmt, ...){
+    va_list ap;
+    for(;;){
+        size_t room = g_cap - g_len;
+        va_start(ap, fmt);
+        int n = vsnprintf(g_buf != NULL ? g_buf + g_len : NULL, room, fmt, ap);
+        va_end(ap);
+        if(n < 0){ return; }
+        if((size_t)n < room){ g_len += (size_t)n; return; }
+
+        size_t new_cap = g_cap != 0 ? g_cap * 2 : 4096;
+        while(new_cap - g_len <= (size_t)n){ new_cap *= 2; }
+        char *tmp = (char*)realloc(g_buf, new_cap);
+        if(tmp == NULL){ return; }
+        g_buf = tmp;
+        g_cap = new_cap;
+    }
+}
+
+static void rawEol(void){
+    rawAppend(g_refresh ? "\033[K\n" : "\n");
+    g_rows++;
+}
+
+// A horizontal border. `junction` is the column of an extra '+' (where the keys box meets it), or -1.
+static void rawBorder(int junction){
+    int total = g_inner + 4;
+    rawAppend("+");
+    for(int col = 1; col < total - 1; col++){ rawAppend("%c", col == junction ? '+' : '-'); }
+    rawAppend("+");
+    rawEol();
+}
+
+// --- current line
+
+static void bufAppend(const char *fmt, ...){
+    va_list ap;
+    va_start(ap, fmt);
+    size_t room = sizeof g_line - g_line_len;
+    int n = vsnprintf(g_line + g_line_len, room, fmt, ap);
+    va_end(ap);
+    if(n < 0){ return; }
+    g_line_len += ((size_t)n < room) ? (size_t)n : room - 1;
+}
+
+static void bufRepeat(char c, int n){
+    for(int i = 0; i < n; i++){ bufAppend("%c", c); }
+}
+
+// Columns the text takes on screen: ANSI escape sequences are not counted.
+static int visibleLength(const char *s, size_t n){
+    int count = 0;
+    for(size_t i = 0; i < n; i++){
+        if(s[i] == '\033'){
+            i++;
+            if(i < n && s[i] == '['){
+                i++;
+                while(i < n && !(s[i] >= '@' && s[i] <= '~')){ i++; } // up to the final byte
+            }
+            continue;
         }
+        count++;
     }
-    printf("\n");
+    return count;
 }
 
-void printProcessQueue(const ProcessQueue *queue, const char *title){
-    printf("%s ", title);
-    if(isEmpty(queue)){ printf("empty"); }
+// Closes the current line: left border, text, padding up to `width` columns, then `tail`.
+static void closeLine(int width, const char *tail){
+    int pad = width - visibleLength(g_line, g_line_len);
+    rawAppend("| ");
+    rawAppend("%.*s", (int)g_line_len, g_line);
+    if(pad > 0){ rawAppend("%*s", pad, ""); }
+    rawAppend("%s", tail);
+    rawEol();
+    g_line_len = 0;
+}
 
-    for(const Node *n = queue->front; n != NULL; n = n->next){
-        printf("[%d,%d,%d]", n->process->pid, n->process->memory_required, n->process->remaining_time);
+static void bufEol(void){ closeLine(g_inner, " |"); }
+
+// A line whose right end is the keys box: `tail` is the box part, BOX_WIDTH columns.
+static void bufEolBox(const char *tail){ closeLine(g_inner + 2 - BOX_WIDTH, tail); }
+
+// Colored brackets when ANSI is available; otherwise each state gets its own bracket shape.
+static void bufBracket(BlockStyle style, bool opening){
+    if(g_ansi){
+        const char *color = style == STYLE_RUNNING ? COLOR_RUNNING : style == STYLE_WAITING ? COLOR_WAITING : COLOR_HOLE;
+        bufAppend("%s%c%s", color, opening ? '[' : ']', COLOR_RESET);
+    } else {
+        char open = style == STYLE_RUNNING ? '{' : style == STYLE_HOLE ? '(' : '[';
+        char close = style == STYLE_RUNNING ? '}' : style == STYLE_HOLE ? ')' : ']';
+        bufAppend("%c", opening ? open : close);
     }
-    printf("\n");
 }
 
-void printCurrentProcess(const Scheduler *scheduler){
-    const Process *p = scheduler->current_process;
+/*
+A block of exactly `cells` columns: [ text ] with the text centered.
+- ANSI + FILLED_BLOCKS: the whole block gets a background color. Brackets are black, so two blocks of
+  the same color next to each other can still be told apart. Every block ends with a reset, because
+  "erase to end of line" would otherwise paint the rest of the line with the background color.
+- ANSI without filling: colored brackets only.
+- No ANSI: each state has its own bracket shape and its own filler ('#' running, '=' waiting, '.' hole).
+*/
+static void bufBlock(BlockStyle style, const char *text, int cells){
+    int len = (int)strlen(text);
+    int inner = cells - 2;
+    if(inner < len){ inner = len; }
+    int pad_left = (inner - len) / 2;
+    int pad_right = inner - len - pad_left;
 
-    if(p == NULL){
-        printf("CPU: no process running\n");
-        return;
+    char fill = ' ';
+    if(!g_ansi){ fill = style == STYLE_RUNNING ? '#' : style == STYLE_HOLE ? '.' : '='; }
+
+    bool filled = g_ansi && FILLED_BLOCKS;
+    if(filled){
+        const char *bg = style == STYLE_RUNNING ? BG_RUNNING : style == STYLE_WAITING ? BG_WAITING : BG_HOLE;
+        bufAppend("%s[", bg);
+    } else { bufBracket(style, true); }
+
+    bufRepeat(fill, pad_left);
+    bufAppend("%s", text);
+    bufRepeat(fill, pad_right);
+
+    if(filled){ bufAppend("]%s", COLOR_RESET); }
+    else { bufBracket(style, false); }
+}
+
+static void sectionBreak(void){ // a divider between sections, never before the first one
+    if(g_sections++ > 0){ rawBorder(-1); }
+}
+
+void terminalFrameBegin(const TerminalControl *ctl, int cycle, FitAlgorithm algorithm){
+    int cols, rows;
+    terminalSize(&cols, &rows);
+    g_inner = (cols > 0 ? cols : 80) - 5; // the frame is 4 wider; one column stays free so the console never wraps
+    if(g_inner < INNER_MIN){ g_inner = INNER_MIN; }
+    if(g_inner > INNER_MAX){ g_inner = INNER_MAX; }
+    g_term_rows = rows;
+    g_refresh = ctl->refresh_mode && g_ansi && (rows <= 0 || rows >= REFRESH_MIN_ROWS);
+    g_len = 0;
+    g_line_len = 0;
+    g_rows = 0;
+    g_sections = 0;
+
+    g_memory_rows = MEMORY_MAX_ROWS;
+    g_queue_rows = QUEUE_MAX_ROWS;
+    if(g_refresh && rows > 0){
+        // A frame that redraws in place must fit the window: it takes FRAME_MIN_LINES with one row per
+        // section, and every extra row of blocks adds a line.
+        int extra = rows - FRAME_MIN_LINES - 4; // margin: the "+N" messages may add a line each, and the step prompt another
+        if(extra < 0){ extra = 0; }
+        g_memory_rows = 1 + extra / 3;
+        g_queue_rows = 1 + extra / 3;
+        if(g_memory_rows > MEMORY_MAX_ROWS){ g_memory_rows = MEMORY_MAX_ROWS; }
+        if(g_queue_rows > QUEUE_MAX_ROWS){ g_queue_rows = QUEUE_MAX_ROWS; }
     }
-    printf("CPU: [%d,%d,%d] | remaining quantum: %d de %d | context switches: %d\n",
-           p->pid, p->memory_required, p->remaining_time,
-           scheduler->quantum_remaining, scheduler->quantum,
-           scheduler->context_switchs);
+
+    rawAppend(g_refresh ? "\033[H" : "\n\n"); // scrolling mode: two blank lines between cycles
+    rawBorder(-1);
+    bufAppend("SIMULATION  |  Cycle %d  |  %s", cycle, algorithm == BEST_FIT ? "Best-fit" : "First-fit");
+    bufEol();
+    g_paused_col = 3 + g_inner - PAUSED_WIDTH; // last columns of the header line, inside the frame
+    g_sections = 1;
 }
 
-static void frameStart(const TerminalControl *ctl){
-    if (ctl->refresh_mode) { printf("\033[H\033[J"); } 
-    else { printf("\n\n"); }
+void terminalShowEntering(const Process *process, bool placed){
+    sectionBreak();
+    bufAppend("Enter process: ");
+    if(process == NULL){ bufAppend("NO ONE"); }
+    else {
+        bufAppend("[%d,%d,%d]", process->pid, process->memory_required, process->remaining_time);
+        if(!placed){ bufAppend("  waiting for a gap"); }
+    }
+    bufEol();
 }
 
-void printSimulationScreen(int tick, const char *event, const Memory *m, const ProcessQueue *new_processes, const Scheduler *scheduler, const TerminalControl *ctl){
-    int used = 0;
+/*
+Each block is drawn as [pid,size,quantum] (holes: [size]), colored by state.
+Its width is proportional to its size in KB (cumulative boundaries, so rounding never drifts),
+unless the text needs more room. When the line is full, drawing continues on the next row.
+*/
+void terminalShowMemory(const Memory *m, const Process *running, bool after_turn){
+    sectionBreak();
+    int width = g_inner;
+
+    long used = 0;
     for(int i = 0; i < m->block_count; i++){
         if(m->blocks[i].process != NULL){ used += m->blocks[i].size; }
     }
 
-    frameStart(ctl);
-    printf("----- CYCLE %d -----\n", tick);
-    printf("Event: %s\n", event);
-    printf("Speed: %d ms | Mode: %s | Screen: %s\n", ctl->delay_ms,
-           ctl->step_mode ? "step-by-step" : "automatic",
-           ctl->refresh_mode ? "reflesh" : "record");
-    printf("Keys: +/- speed | s step-by-step | r screen | p pause | q exit\n");
+    char left[64], right[32];
+    if(after_turn){ snprintf(left, sizeof left, "MEMORY (after turn)"); }
+    else { snprintf(left, sizeof left, "MEMORY (%d KB)", m->total_kb); }
+    snprintf(right, sizeof right, "[Used: %.1f%%]", 100.0 * (double)used / m->total_kb);
+    int gap = width - (int)strlen(left) - (int)strlen(right);
+    bufAppend("%s%*s%s", left, gap < 1 ? 1 : gap, "", right);
+    bufEol();
 
-    printf("--- Memory ---\n");
-    printMemory(m);
-    printf("Occupied: %d KB (%.1f%%) | Free: %d KB\n",
-           used, 100.0 * used / m->total_kb, m->total_kb - used);
+    int row_used = 0, rows = 1, prev_edge = 0, hidden = 0;
+    long cumulative = 0;
 
-    printf("--- Processes ---\n");
-    printProcessQueue(new_processes, "NEW ");
-    printProcessQueue(&scheduler->ready_queue, "RR  ");
-    printCurrentProcess(scheduler);
-    printf("\n");
+    for(int i = 0; i < m->block_count; i++){
+        const Block *b = &m->blocks[i];
+        char text[48];
+        BlockStyle style;
+
+        if(b->process == NULL){
+            snprintf(text, sizeof text, "%d", b->size);
+            style = STYLE_HOLE;
+        } else {
+            snprintf(text, sizeof text, "%d,%d,%d", b->process->pid, b->size, b->process->remaining_time);
+            style = (b->process == running) ? STYLE_RUNNING : STYLE_WAITING;
+        }
+
+        cumulative += b->size;
+        int edge = (int)(cumulative * width / m->total_kb);
+        int cells = edge - prev_edge;
+        prev_edge = edge;
+
+        int len = (int)strlen(text);
+        int min_cells = len + 2;
+        if(cells < min_cells){ cells = min_cells; }
+
+        if(row_used + cells > width){
+            int room = width - row_used;
+            if(room >= min_cells){
+                cells = room; // earlier blocks needed extra room for their text: shrink this one to stay in the row
+            } else {
+                if(rows >= g_memory_rows){ hidden = m->block_count - i; break; }
+                bufEol();
+                rows++;
+                row_used = 0;
+                if(cells > width){ cells = width; }
+            }
+        }
+
+        bufBlock(style, text, cells);
+        row_used += cells;
+    }
+    if(hidden > 0){
+        char more[32];
+        snprintf(more, sizeof more, " ... +%d blocks", hidden);
+        if(row_used + (int)strlen(more) > width){ bufEol(); }
+        bufAppend("%s", more);
+    }
+    bufEol();
 }
 
+void terminalShowAttending(const Process *running){
+    sectionBreak();
+    bufAppend("Attending: ");
+    if(running == NULL){ bufAppend("none (CPU idle)"); }
+    else {
+        char number[16];
+        snprintf(number, sizeof number, "%d", running->pid);
+        bufBlock(STYLE_RUNNING, number, (int)strlen(number) + 4);
+    }
+    bufEol();
+}
+
+void terminalShowQueue(const ProcessQueue *queue){
+    sectionBreak();
+    int width = g_inner;
+
+    bufAppend("RR Queue  (next -> last)");
+    bufEol();
+    if(isEmpty(queue)){ bufAppend("empty"); }
+
+    int col = 0, rows = 1, shown = 0;
+    for(const Node *n = queue->front; n != NULL; n = n->next){
+        char number[16];
+        snprintf(number, sizeof number, "%d", n->process->pid);
+        int chip = (int)strlen(number) + 4;                  // brackets and one space of padding each side
+        int cells = chip + (n->next != NULL ? 2 : 0);        // plus "->"
+
+        if(col + cells > width){
+            if(rows >= g_queue_rows){ break; }
+            bufEol();
+            col = 0;
+            rows++;
+        }
+        bufBlock(STYLE_WAITING, number, chip);
+        if(n->next != NULL){ bufAppend("->"); }
+        col += cells;
+        shown++;
+    }
+    if(shown < queue->size){
+        char more[32];
+        snprintf(more, sizeof more, " ... +%d", queue->size - shown);
+        if(col + (int)strlen(more) > width){ bufEol(); }
+        bufAppend("%s", more);
+    }
+    bufEol();
+}
+
+// Printed right under the second memory view: what happened in the turn, including the condensation.
+void terminalShowTurnResult(SchedulerResults result, int pid, int merged_holes){
+    switch(result){
+        case SCHEDULER_PROCESS_FINISHED:
+            bufAppend("Process %d finished  |  holes condensed: ", pid);
+            if(merged_holes > 0){ bufAppend("yes (%d -> 1)", merged_holes + 1); }
+            else { bufAppend("no"); }
+            break;
+        case SCHEDULER_QUANTUM_EXPIRED:
+            bufAppend("Process %d quantum expired  |  back to the RR queue", pid);
+            break;
+        case SCHEDULER_NO_PROCESSES:
+            bufAppend("CPU idle");
+            break;
+        default:
+            bufAppend("Process %d running", pid);
+            break;
+    }
+    bufEol();
+}
+
+static void legendItem(BlockStyle style, const char *label){
+    bufBlock(style, "", 5);
+    bufAppend(" %s", label);
+}
+
+// A row of the keys box: BOX_WIDTH columns, its right border is the window's.
+static void boxRow(char *out, size_t size, const char *text){
+    snprintf(out, size, "| %-*s |", BOX_WIDTH - 4, text);
+}
+
+/*
+Bottom of the window: the color legend on the left and the keys box docked in the bottom-right corner.
+The box shares the window's right and bottom borders, so its top row ends in a '+' and the bottom
+border gets a '+' where the box begins.
+*/
+void terminalFrameEnd(void){
+    sectionBreak();
+    char tail[BOX_WIDTH + 1];
+
+    legendItem(STYLE_RUNNING, "Running");
+    snprintf(tail, sizeof tail, "+%.*s+", BOX_WIDTH - 2, "-----------------------------------------------");
+    bufEolBox(tail);
+
+    legendItem(STYLE_WAITING, "Waiting (RR)");
+    boxRow(tail, sizeof tail, "[r] Screen  [s] Step  [p] Pause");
+    bufEolBox(tail);
+
+    legendItem(STYLE_HOLE, "Hole");
+    boxRow(tail, sizeof tail, "[+/-] Speed  [q] Quit");
+    bufEolBox(tail);
+
+    rawBorder(g_inner + 4 - BOX_WIDTH);
+    if(g_refresh){ rawAppend("\033[J"); } // erase whatever the previous frame left below
+
+    fwrite(g_buf, 1, g_len, stdout);
+    fflush(stdout);
+}
+
+/*
+Shows or hides "PAUSED" at the end of the SIMULATION line of the frame that is on screen.
+The cursor is below the frame, so it goes up to the header, writes, and comes back (save/restore).
+Without ANSI, or when the header already scrolled out of the window, a plain line is printed instead.
+*/
+static void showPaused(bool paused){
+    bool header_visible = g_rows >= 2 && (g_term_rows <= 0 || g_rows <= g_term_rows - 1);
+
+    if(g_ansi && header_visible){
+        printf("\033" "7");                       // save the cursor position
+        printf("\033[%dA\033[%dG", g_rows - 1, g_paused_col);
+        if(paused){ printf("%sPAUSED%s", COLOR_PAUSED, COLOR_RESET); }
+        else { printf("      "); }
+        printf("\033" "8");                       // restore the cursor position
+    } else if(paused){
+        printf("\nPAUSED\n");
+    }
+    fflush(stdout);
+}
 // Control
 
 void terminalControlInit(TerminalControl *ctl){
     ctl->delay_ms = TERMINAL_DELAY_DEFAULT;
     ctl->step_mode = false;
-    ctl->refresh_mode = false;
-    terminalEnableAnsi();
+    ctl->refresh_mode = g_ansi && !ctl->refresh_mode;
+    g_ansi = terminalEnableAnsi();
 }
 
-static bool waitResume(void){
-    printf("\n[PAUSE] p: continue | q: exit\n");
-    fflush(stdout);
+static bool waitResume(TerminalControl *ctl){
+    showPaused(true);
 
     for(;;){
         int k = readKey();
-        if(k == 'p' || k == 'P'){ return true; }
+        if(k == 'p' || k == 'P'){ showPaused(false); return true; }
         if(k == 'q' || k == 'Q'){ return false; }
+        if(k == 's' || k == 'S'){ ctl->step_mode = !ctl->step_mode; }
+        if(k == 'r' || k == 'R'){ ctl->refresh_mode = g_ansi && !ctl->refresh_mode; }
+        if(k == '+'){
+            ctl->delay_ms -= TERMINAL_DELAY_STEP;
+            if(ctl->delay_ms < 0){ ctl->delay_ms = 0; }
+        }
+        if(k == '-'){
+            ctl->delay_ms += TERMINAL_DELAY_STEP;
+            if(ctl->delay_ms > TERMINAL_DELAY_MAX){ ctl->delay_ms = TERMINAL_DELAY_MAX; }
+        }
     }
 }
 
@@ -229,7 +613,7 @@ TerminalAction terminalWaitNextTick(TerminalControl *ctl){
                     ctl->step_mode = true;
                     return TERMINAL_CONTINUE;
                 case 'p': case 'P':
-                    if(!waitResume()){ return TERMINAL_STOP; }
+                    if(!waitResume(ctl)){ return TERMINAL_STOP; }
                     break;
                 case 'r': case 'R':
                     ctl->refresh_mode = !ctl->refresh_mode;

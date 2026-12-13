@@ -16,7 +16,7 @@ Process *queueFront(const ProcessQueue *queue){
 }
 
 bool enqueue(ProcessQueue *queue, Process *process){
-    Node *new_node = malloc(sizeof(Node));
+    Node *new_node = (Node*)malloc(sizeof(Node));
 
     if(new_node == NULL){ return false; }
 
