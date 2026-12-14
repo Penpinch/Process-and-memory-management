@@ -7,6 +7,7 @@
 #include "../headers/queue.h"
 #include "../headers/scheduler.h"
 #include "../headers/memory.h"
+#include "../headers/stadistics.h"
 
 #define TERMINAL_DELAY_DEFAULT 500   
 #define TERMINAL_DELAY_STEP 100   
@@ -22,14 +23,16 @@ typedef enum { TERMINAL_CONTINUE, TERMINAL_STOP } TerminalAction;
 
 const char *resultToString(SchedulerResults sch_results);
 
-// One screen per cycle. Each call renders its section into an internal buffer (so it captures the state at that moment)
+// One screen per cycle. Each call renders its section into an internal buffer
+// (so it captures the state at that moment)
 void terminalFrameBegin(const TerminalControl *ctl, int cycle, FitAlgorithm algorithm);
-void terminalShowEntering(const Process *process, bool placed);
+void terminalShowEntering(const Process *process, bool placed); // process == NULL: nobody
 void terminalShowMemory(const Memory *m, const Process *running, bool after_turn);
 void terminalShowAttending(const Process *running);
 void terminalShowQueue(const ProcessQueue *queue);
 void terminalShowTurnResult(SchedulerResults result, int pid, int merged_holes);
-void terminalFrameEnd(); // draws everything at once
+//void terminalFrameEnd();  draws everything at once
+void terminalFrameEnd(const Statistics *stats, const Settings *settings); // draws everything at once
 
 void terminalControlInit(TerminalControl *ctl);
 TerminalAction terminalWaitNextTick(TerminalControl *ctl);

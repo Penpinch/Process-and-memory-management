@@ -78,7 +78,7 @@ int main(void){
         }
 
         terminalShowEntering(entering, placed);
-        terminalShowMemory(&memory, scheduler.current_process, false);
+        //terminalShowMemory(&memory, scheduler.current_process, false);
         terminalShowAttending(scheduler.current_process);
         terminalShowQueue(&scheduler.ready_queue);
 
@@ -112,11 +112,19 @@ int main(void){
             }
         }
 
-        terminalShowMemory(&memory, NULL, true);
+       /* terminalShowMemory(&memory, NULL, true);
         terminalShowTurnResult(result, running_pid, merged_holes);
         terminalFrameEnd();
 
         statsRecordCycle(&stats, &memory, quantum_used_in_tick);
+
+        if (terminalWaitNextTick(&ctl) == TERMINAL_STOP) { break; }*/
+
+        terminalShowMemory(&memory, NULL, true);
+        terminalShowTurnResult(result, running_pid, merged_holes);
+
+        statsRecordCycle(&stats, &memory, quantum_used_in_tick);
+        terminalFrameEnd(&stats, &settings);
 
         if (terminalWaitNextTick(&ctl) == TERMINAL_STOP) { break; }
 

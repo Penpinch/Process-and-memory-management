@@ -11,13 +11,6 @@
 
 #define KEY_POLL_MS 20
 
-// Filled blocks: background color with black text (readable on any terminal theme).
-#define BG_RUNNING "\033[48;5;226m\033[30m"
-#define BG_WAITING "\033[48;5;208m\033[30m"
-#define BG_HOLE    "\033[48;5;33m\033[30m"
-
-#define FILLED_BLOCKS 1  // 1: blocks are filled rectangles; 0: only the brackets are colored
-
 // Key presses and pauses
 #ifdef _WIN32
     #include <windows.h>
@@ -153,11 +146,12 @@ const char *resultToString(SchedulerResults sch_results){
 
 #define MEMORY_MAX_ROWS 4   // rows of blocks drawn per memory (keeps the screen height bounded)
 #define QUEUE_MAX_ROWS 2
-#define FRAME_MIN_LINES 21  // lines of a frame when every memory view and the queue use a single row
+//#define FRAME_MIN_LINES 21  lines of a frame when every memory view and the queue use a single row
+#define FRAME_MIN_LINES 32  // lines of a frame when every memory view and the queue use a single row
 #define REFRESH_MIN_ROWS (FRAME_MIN_LINES + 5) // smaller windows keep scrolling: an in-place frame would not fit
 #define INNER_MIN 52        // columns available inside the window frame
 #define INNER_MAX 114
-#define BOX_WIDTH 35        // keys box, borders included
+//#define BOX_WIDTH 35         keys box, borders included
 #define PAUSED_WIDTH 6      // "PAUSED"
 
 typedef enum { STYLE_RUNNING, STYLE_WAITING, STYLE_HOLE } BlockStyle;
@@ -175,6 +169,7 @@ static int g_sections = 0;
 static int g_rows = 0;         // rows written in this frame, borders included
 static int g_term_rows = 0;
 static int g_paused_col = 1;   // 1-based column where "PAUSED" is written
+static int g_split = 25;       // width of the left column (statistics / legend)
 
 // --- frame buffer (raw: no borders added)
 
@@ -258,7 +253,7 @@ static void closeLine(int width, const char *tail){
 static void bufEol(void){ closeLine(g_inner, " |"); }
 
 // A line whose right end is the keys box: `tail` is the box part, BOX_WIDTH columns.
-static void bufEolBox(const char *tail){ closeLine(g_inner + 2 - BOX_WIDTH, tail); }
+//static void bufEolBox(const char *tail){ closeLine(g_inner + 2 - BOX_WIDTH, tail); }
 
 // Colored brackets when ANSI is available; otherwise each state gets its own bracket shape.
 static void bufBracket(BlockStyle style, bool opening){
@@ -311,9 +306,10 @@ static void sectionBreak(void){ // a divider between sections, never before the 
 void terminalFrameBegin(const TerminalControl *ctl, int cycle, FitAlgorithm algorithm){
     int cols, rows;
     terminalSize(&cols, &rows);
-    g_inner = (cols > 0 ? cols : 80) - 5; // the frame is 4 wider; one column stays free so the console never wraps
+    g_inner = (cols > 0 ? cols : 80) - 5;
     if(g_inner < INNER_MIN){ g_inner = INNER_MIN; }
     if(g_inner > INNER_MAX){ g_inner = INNER_MAX; }
+    g_split = g_inner / 2 - 1; // the right column gets the rest of the inner width
     g_term_rows = rows;
     g_refresh = ctl->refresh_mode && g_ansi && (rows <= 0 || rows >= REFRESH_MIN_ROWS);
     g_len = 0;
@@ -499,16 +495,17 @@ static void legendItem(BlockStyle style, const char *label){
 }
 
 // A row of the keys box: BOX_WIDTH columns, its right border is the window's.
-static void boxRow(char *out, size_t size, const char *text){
+/*static void boxRow(char *out, size_t size, const char *text){
     snprintf(out, size, "| %-*s |", BOX_WIDTH - 4, text);
-}
+}*/
 
 /*
 Bottom of the window: the color legend on the left and the keys box docked in the bottom-right corner.
 The box shares the window's right and bottom borders, so its top row ends in a '+' and the bottom
 border gets a '+' where the box begins.
 */
-void terminalFrameEnd(void){
+
+/*void terminalFrameEnd(void){
     sectionBreak();
     char tail[BOX_WIDTH + 1];
 
@@ -527,6 +524,77 @@ void terminalFrameEnd(void){
     rawBorder(g_inner + 4 - BOX_WIDTH);
     if(g_refresh){ rawAppend("\033[J"); } // erase whatever the previous frame left below
 
+    fwrite(g_buf, 1, g_len, stdout);
+    fflush(stdout);
+}*/
+
+// Closes a two-column row: the left cell is what is in g_line, the right cell is `right`.
+static void twoColumnEol(const char *right){
+    int pad = g_split - visibleLength(g_line, g_line_len);
+    int right_width = g_inner - g_split - 2;
+
+    rawAppend("| ");
+    rawAppend("%.*s", (int)g_line_len, g_line);
+    if(pad > 0){ rawAppend("%*s", pad, ""); }
+    rawAppend("| ");
+    rawAppend("%-*.*s", right_width, right_width, right);
+    rawAppend(" |");
+    rawEol();
+    g_line_len = 0;
+}
+
+// Bottom of the window: live statistics on the left, configuration on the right.
+static void showLiveStatsAndSettings(const Statistics *stats, const Settings *settings){
+    char left[8][32];
+    char right[5][32];
+
+    snprintf(left[0], sizeof left[0], "Cycle: %d", stats->total_cycles);
+    snprintf(left[1], sizeof left[1], "Attended: %d   Gen: %d", stats->processes_completed, stats->processes_generated);
+    snprintf(left[2], sizeof left[2], "Rejected: %d  Holes: %d", stats->processes_rejected, stats->current_holes);
+    snprintf(left[3], sizeof left[3], "Mem: %.1f%%  avg: %.1f%%", stats->current_memory_usage_pct, stats->avg_memory_usage_pct);
+    snprintf(left[4], sizeof left[4], "Peak: %zu / %zu KB", stats->peak_used_kb, stats->total_memory_kb);
+    snprintf(left[5], sizeof left[5], "Avg wait: %.2f cycles", stats->avg_waiting_time);
+    snprintf(left[6], sizeof left[6], "CPU active: %ld cycles", stats->total_quantum_served);
+    snprintf(left[7], sizeof left[7], "Frag. avg: %.2f%%", stats->avg_external_fragmentation_pct);
+
+    snprintf(right[0], sizeof right[0], "Memory: %d MB (%d KB)", settings->memory_size, settings->memory_size * 1024);
+    snprintf(right[1], sizeof right[1], "Max mem/process: %d KB", settings->max_memory_process);
+    snprintf(right[2], sizeof right[2], "System quantum: %d", settings->system_quantum);
+    snprintf(right[3], sizeof right[3], "Max quantum/process: %d", settings->max_quantum_process);
+    snprintf(right[4], sizeof right[4], "Algorithm: %s", settings->algorithm == BEST_FIT ? "Best-fit" : "First-fit");
+
+    bufAppend("STATISTICS (live)");
+    twoColumnEol("CONFIGURATION");
+    rawBorder(g_split + 2);
+
+    for(int i = 0; i < 8; i++){
+        bufAppend("%s", left[i]);
+        twoColumnEol(i < 5 ? right[i] : "");
+    }
+}
+
+// Bottom of the window: color legend on the left, keys on the right. Shown once per frame.
+static void showLegendAndKeys(void){
+    legendItem(STYLE_RUNNING, "Running");
+    twoColumnEol("[r] Screen   [s] Step");
+
+    legendItem(STYLE_WAITING, "Waiting (RR)");
+    twoColumnEol("[p] Pause    [+/-] Speed");
+
+    legendItem(STYLE_HOLE, "Hole");
+    twoColumnEol("[q] Quit");
+}
+
+void terminalFrameEnd(const Statistics *stats, const Settings *settings){
+    int junction = g_split + 2;
+
+    rawBorder(-1);                          // divider between the simulation and the bottom blocks
+    showLiveStatsAndSettings(stats, settings);
+    rawBorder(junction);
+    showLegendAndKeys();
+    rawBorder(junction);
+
+    if(g_refresh){ rawAppend("\033[J"); }  // erase whatever the previous frame left below
     fwrite(g_buf, 1, g_len, stdout);
     fflush(stdout);
 }
@@ -550,6 +618,7 @@ static void showPaused(bool paused){
     }
     fflush(stdout);
 }
+
 // Control
 
 void terminalControlInit(TerminalControl *ctl){
@@ -681,7 +750,7 @@ static int askMemorySize(int current){
     char line[64];
 
     for(;;){
-        printf("Memory size in MB MB (1, 4 u 8) (actual %d): ", current);
+        printf("Memory size in MB (1, 4 u 8) (actual %d): ", current);
         fflush(stdout);
 
         if(!readLine(line, sizeof line)){ return current; }
@@ -718,7 +787,7 @@ bool terminalConfigure(Settings *settings){
 
     int max_kb = mem * 1024; // a process can't be bigger than the memory
     int current_p = settings->max_memory_process > max_kb ? max_kb : settings->max_memory_process;
-    int max_p = askInt("Maximum memory size per process (KB)", current_p, 1, max_kb);
+        int max_p = askInt("Maximum memory size per process (KB)", current_p, 1, max_kb);;
 
     int sys_q = askInt("System quantum (CPU cycles per process)", settings->system_quantum, 1, INT_MAX);
     int max_q = askInt("Maximum processing quantum per process", settings->max_quantum_process, 1, INT_MAX);
