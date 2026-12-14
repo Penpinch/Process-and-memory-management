@@ -32,11 +32,9 @@ void statsRecordCycle(Statistics *stats, const Memory *memory, long quantum_used
         }
     }
 
-    int cycles_elapsed = (quantum_used_in_cycle > 0) ? (int)quantum_used_in_cycle : 1;
     int prev_cycles = stats->total_cycles;
-    stats->total_cycles += cycles_elapsed;
+    stats->total_cycles += 1;
 
-    // stats->total_cycles++;
     stats->current_used_kb = used_kb;
     stats->current_free_kb = free_kb;
     stats->current_holes = holes;
@@ -46,26 +44,15 @@ void statsRecordCycle(Statistics *stats, const Memory *memory, long quantum_used
     }
 
     if (stats->total_memory_kb > 0) {
-        stats->current_memory_usage_pct =
-            ((double)used_kb / (double)stats->total_memory_kb) * 100.0;
-        // stats->avg_memory_usage_pct =
-        //     ((stats->avg_memory_usage_pct * (double)(stats->total_cycles - 1)) +
-        //      stats->current_memory_usage_pct) / (double)stats->total_cycles;
-        stats->avg_memory_usage_pct =
-            ((stats->avg_memory_usage_pct * (double)(prev_cycles)) +
-             (stats->current_memory_usage_pct * (double)(cycles_elapsed))) / (double)stats->total_cycles;
+        stats->current_memory_usage_pct = ((double)used_kb / (double)stats->total_memory_kb) * 100.0;
+        stats->avg_memory_usage_pct = ((stats->avg_memory_usage_pct * (double)prev_cycles) + stats->current_memory_usage_pct) / (double)stats->total_cycles;
     }
 
     double ext_frag = 0.0;
     if (free_kb > 0) {
         ext_frag = ((double)(free_kb - largest_hole_kb) / (double)free_kb) * 100.0;
     }
-    // stats->avg_external_fragmentation_pct =
-    //     ((stats->avg_external_fragmentation_pct * (double)(stats->total_cycles - 1)) +
-    //      ext_frag) / (double)stats->total_cycles;
-    stats->avg_external_fragmentation_pct =
-        ((stats->avg_external_fragmentation_pct * (double)prev_cycles) +
-         (ext_frag * (double)cycles_elapsed)) / (double)stats->total_cycles;
+    stats->avg_external_fragmentation_pct = ((stats->avg_external_fragmentation_pct * (double)prev_cycles) + ext_frag) / (double)stats->total_cycles;
 
 
     if (quantum_used_in_cycle > 0) {
@@ -93,34 +80,4 @@ void statsRecordProcessCompleted(Statistics *stats, long quantum_consumed, long 
         ((stats->avg_waiting_time * (double)n) + (double)waiting_time) / (double)(n + 1);
 
     stats->processes_completed++;
-}
-
-void statsPrintLive(const Statistics *stats) {
-    if (!stats) return;
-
-    printf("[LIVE | Cycle %d] Memory: %zu/%zu KB (%.1f%%) | Holes: %d | Attended to: %d\n",
-           stats->total_cycles,
-           stats->current_used_kb,
-           stats->total_memory_kb,
-           stats->current_memory_usage_pct,
-           stats->current_holes,
-           stats->processes_completed);
-}
-
-void statsPrintSummary(const Statistics *stats) {
-    if (!stats) return;
-
-    printf("\n==== SIMULATION STATISTICS ====\n");
-    printf("Processes handled               : %d processes\n", stats->processes_completed);
-    printf("Average wait time               : %.2f cycles\n", stats->avg_waiting_time);
-    printf("Average memory usage            : %.2f%%\n", stats->avg_memory_usage_pct);
-    printf("---- Additional indicators ----\n");
-    printf("Executed cycles                 : %d cycles\n", stats->total_cycles);
-    printf("Generated processes             : %d processes\n", stats->processes_generated);
-    printf("Allocation failures             : %d attemps\n", stats->processes_rejected);
-    printf("CPU active time                 : %ld cycles\n", stats->total_quantum_served);
-    printf("Average external fragmentation  : %.2f%%\n", stats->avg_external_fragmentation_pct);
-    printf("Peak memory usage               : %zu / %zu KB\n",
-           stats->peak_used_kb, stats->total_memory_kb);
-    printf("==================================\n");
 }

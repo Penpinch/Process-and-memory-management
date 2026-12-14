@@ -11,8 +11,7 @@
 #include "../headers/terminal.h"
 #include "../headers/stadistics.h"
 
-int main(void){
-    // Full buffering: each cycle is written in one go. Must be the first thing done with stdout.
+int main(){
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
 
     Settings settings = defaultSettings();
@@ -21,11 +20,10 @@ int main(void){
     ProcessQueue new_processes;
     TerminalControl ctl;
     Statistics stats;
-    int system_tick = 1; // simulation clock (advances by the time each turn uses)
-    int cycle = 1;       // loop iteration, what the screen shows as "Cycle"
-    int finished_processes = 0;
+    int system_tick = 1;
+    int cycle = 1;
 
-    srand((unsigned)time(NULL));
+    srand(time(NULL));
     resetCurrentPid();
 
     terminalControlInit(&ctl);
@@ -37,6 +35,7 @@ int main(void){
         printf("There is not enough memory to start the simulation\n");
         return 1;
     }
+
     schedulerInit(&scheduler, settings.system_quantum);
     queueInit(&new_processes);
     statsInit(&stats, (size_t)memory.total_kb);
@@ -44,8 +43,7 @@ int main(void){
     for (;;) {
         terminalFrameBegin(&ctl, cycle, settings.algorithm);
 
-        // A new process is generated only when nobody is waiting to enter
-        if (isEmpty(&new_processes)) {
+        if (isEmpty(&new_processes)) { // generate process when NEW process queue is empty
             Process *process = generateProcess(&settings, system_tick);
             if (process != NULL) {
                 if (enqueue(&new_processes, process)) { statsRecordProcessGenerated(&stats); }
@@ -78,7 +76,6 @@ int main(void){
         }
 
         terminalShowEntering(entering, placed);
-        //terminalShowMemory(&memory, scheduler.current_process, false);
         terminalShowAttending(scheduler.current_process);
         terminalShowQueue(&scheduler.ready_queue);
 
@@ -99,7 +96,7 @@ int main(void){
         } else if (result == SCHEDULER_PROCESS_FINISHED) {
             Process *done = schedulerTerminateProcess(&scheduler);
             if (done != NULL) {
-                processSetFinish(done, system_tick + tick_advance); // also computes waiting_time
+                processSetFinish(done, system_tick + tick_advance);
                 statsRecordProcessCompleted(&stats, done->execution_time, done->waiting_time);
                 memoryFree(&memory, done);
 
@@ -108,17 +105,8 @@ int main(void){
                 merged_holes = blocks_before - memory.block_count;
 
                 processDestroy(&done);
-                finished_processes++;
             }
         }
-
-       /* terminalShowMemory(&memory, NULL, true);
-        terminalShowTurnResult(result, running_pid, merged_holes);
-        terminalFrameEnd();
-
-        statsRecordCycle(&stats, &memory, quantum_used_in_tick);
-
-        if (terminalWaitNextTick(&ctl) == TERMINAL_STOP) { break; }*/
 
         terminalShowMemory(&memory, NULL, true);
         terminalShowTurnResult(result, running_pid, merged_holes);
@@ -131,11 +119,6 @@ int main(void){
         system_tick += tick_advance;
         cycle++;
     }
-
-    printf("\n==================================================\n");
-    printf("Cycles: %d | Finished processes: %d | Context switches: %d\n",
-           cycle, finished_processes, scheduler.context_switchs);
-    statsPrintSummary(&stats);
 
     Process *pending;
     while ((pending = dequeue(&new_processes)) != NULL) { processDestroy(&pending); }

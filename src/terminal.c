@@ -119,6 +119,20 @@
     }
 #endif
 
+void clearScreen(bool ansi){
+    if(ansi){
+        printf("\033[2J\033[H");
+        fflush(stdout);
+        return;
+    }
+#ifdef _WIN32
+    system("cls")
+#else
+        printf("\n\n\n\n\n\n\n\n\n\n");
+    fflush(stdout);
+#endif
+}
+
 const char *resultToString(SchedulerResults sch_results){
     switch(sch_results){
         case SCHEDULER_NO_PROCESSES: return "No processes";
@@ -134,7 +148,7 @@ const char *resultToString(SchedulerResults sch_results){
 #define COLOR_RUNNING "\033[1;38;5;226m"  // yellow
 #define COLOR_WAITING "\033[1;38;5;208m"  // orange
 #define COLOR_HOLE    "\033[1;38;5;33m"   // blue
-#define COLOR_PAUSED  "\033[1;92m"        // bright green
+#define COLOR_STATUS  "\033[1;92m"        // bright green
 #define COLOR_RESET   "\033[0m"
 
 // Filled blocks: background color with black text (readable on any terminal theme).
@@ -152,7 +166,7 @@ const char *resultToString(SchedulerResults sch_results){
 #define INNER_MIN 52        // columns available inside the window frame
 #define INNER_MAX 114
 //#define BOX_WIDTH 35         keys box, borders included
-#define PAUSED_WIDTH 6      // "PAUSED"
+#define STATUS_WIDTH 6      // "PAUSED"
 
 typedef enum { STYLE_RUNNING, STYLE_WAITING, STYLE_HOLE } BlockStyle;
 
@@ -168,8 +182,9 @@ static int g_queue_rows = QUEUE_MAX_ROWS;
 static int g_sections = 0;
 static int g_rows = 0;         // rows written in this frame, borders included
 static int g_term_rows = 0;
-static int g_paused_col = 1;   // 1-based column where "PAUSED" is written
+static int g_status_col = 1;   // 1-based column where "PAUSED" is written
 static int g_split = 25;       // width of the left column (statistics / legend)
+static bool g_last_step_mode = false;
 
 // --- frame buffer (raw: no borders added)
 
@@ -252,10 +267,6 @@ static void closeLine(int width, const char *tail){
 
 static void bufEol(void){ closeLine(g_inner, " |"); }
 
-// A line whose right end is the keys box: `tail` is the box part, BOX_WIDTH columns.
-//static void bufEolBox(const char *tail){ closeLine(g_inner + 2 - BOX_WIDTH, tail); }
-
-// Colored brackets when ANSI is available; otherwise each state gets its own bracket shape.
 static void bufBracket(BlockStyle style, bool opening){
     if(g_ansi){
         const char *color = style == STYLE_RUNNING ? COLOR_RUNNING : style == STYLE_WAITING ? COLOR_WAITING : COLOR_HOLE;
@@ -267,14 +278,6 @@ static void bufBracket(BlockStyle style, bool opening){
     }
 }
 
-/*
-A block of exactly `cells` columns: [ text ] with the text centered.
-- ANSI + FILLED_BLOCKS: the whole block gets a background color. Brackets are black, so two blocks of
-  the same color next to each other can still be told apart. Every block ends with a reset, because
-  "erase to end of line" would otherwise paint the rest of the line with the background color.
-- ANSI without filling: colored brackets only.
-- No ANSI: each state has its own bracket shape and its own filler ('#' running, '=' waiting, '.' hole).
-*/
 static void bufBlock(BlockStyle style, const char *text, int cells){
     int len = (int)strlen(text);
     int inner = cells - 2;
@@ -312,6 +315,7 @@ void terminalFrameBegin(const TerminalControl *ctl, int cycle, FitAlgorithm algo
     g_split = g_inner / 2 - 1; // the right column gets the rest of the inner width
     g_term_rows = rows;
     g_refresh = ctl->refresh_mode && g_ansi && (rows <= 0 || rows >= REFRESH_MIN_ROWS);
+    g_last_step_mode = ctl->step_mode;
     g_len = 0;
     g_line_len = 0;
     g_rows = 0;
@@ -320,8 +324,6 @@ void terminalFrameBegin(const TerminalControl *ctl, int cycle, FitAlgorithm algo
     g_memory_rows = MEMORY_MAX_ROWS;
     g_queue_rows = QUEUE_MAX_ROWS;
     if(g_refresh && rows > 0){
-        // A frame that redraws in place must fit the window: it takes FRAME_MIN_LINES with one row per
-        // section, and every extra row of blocks adds a line.
         int extra = rows - FRAME_MIN_LINES - 4; // margin: the "+N" messages may add a line each, and the step prompt another
         if(extra < 0){ extra = 0; }
         g_memory_rows = 1 + extra / 3;
@@ -334,7 +336,7 @@ void terminalFrameBegin(const TerminalControl *ctl, int cycle, FitAlgorithm algo
     rawBorder(-1);
     bufAppend("SIMULATION  |  Cycle %d  |  %s", cycle, algorithm == BEST_FIT ? "Best-fit" : "First-fit");
     bufEol();
-    g_paused_col = 3 + g_inner - PAUSED_WIDTH; // last columns of the header line, inside the frame
+    g_status_col = 3 + g_inner - STATUS_WIDTH; // last columns of the header line, inside the frame
     g_sections = 1;
 }
 
@@ -349,11 +351,6 @@ void terminalShowEntering(const Process *process, bool placed){
     bufEol();
 }
 
-/*
-Each block is drawn as [pid,size,quantum] (holes: [size]), colored by state.
-Its width is proportional to its size in KB (cumulative boundaries, so rounding never drifts),
-unless the text needs more room. When the line is full, drawing continues on the next row.
-*/
 void terminalShowMemory(const Memory *m, const Process *running, bool after_turn){
     sectionBreak();
     int width = g_inner;
@@ -445,8 +442,8 @@ void terminalShowQueue(const ProcessQueue *queue){
     for(const Node *n = queue->front; n != NULL; n = n->next){
         char number[16];
         snprintf(number, sizeof number, "%d", n->process->pid);
-        int chip = (int)strlen(number) + 4;                  // brackets and one space of padding each side
-        int cells = chip + (n->next != NULL ? 2 : 0);        // plus "->"
+        int chip = (int)strlen(number) + 4;
+        int cells = chip + (n->next != NULL ? 2 : 0);
 
         if(col + cells > width){
             if(rows >= g_queue_rows){ break; }
@@ -468,7 +465,6 @@ void terminalShowQueue(const ProcessQueue *queue){
     bufEol();
 }
 
-// Printed right under the second memory view: what happened in the turn, including the condensation.
 void terminalShowTurnResult(SchedulerResults result, int pid, int merged_holes){
     switch(result){
         case SCHEDULER_PROCESS_FINISHED:
@@ -493,40 +489,6 @@ static void legendItem(BlockStyle style, const char *label){
     bufBlock(style, "", 5);
     bufAppend(" %s", label);
 }
-
-// A row of the keys box: BOX_WIDTH columns, its right border is the window's.
-/*static void boxRow(char *out, size_t size, const char *text){
-    snprintf(out, size, "| %-*s |", BOX_WIDTH - 4, text);
-}*/
-
-/*
-Bottom of the window: the color legend on the left and the keys box docked in the bottom-right corner.
-The box shares the window's right and bottom borders, so its top row ends in a '+' and the bottom
-border gets a '+' where the box begins.
-*/
-
-/*void terminalFrameEnd(void){
-    sectionBreak();
-    char tail[BOX_WIDTH + 1];
-
-    legendItem(STYLE_RUNNING, "Running");
-    snprintf(tail, sizeof tail, "+%.*s+", BOX_WIDTH - 2, "-----------------------------------------------");
-    bufEolBox(tail);
-
-    legendItem(STYLE_WAITING, "Waiting (RR)");
-    boxRow(tail, sizeof tail, "[r] Screen  [s] Step  [p] Pause");
-    bufEolBox(tail);
-
-    legendItem(STYLE_HOLE, "Hole");
-    boxRow(tail, sizeof tail, "[+/-] Speed  [q] Quit");
-    bufEolBox(tail);
-
-    rawBorder(g_inner + 4 - BOX_WIDTH);
-    if(g_refresh){ rawAppend("\033[J"); } // erase whatever the previous frame left below
-
-    fwrite(g_buf, 1, g_len, stdout);
-    fflush(stdout);
-}*/
 
 // Closes a two-column row: the left cell is what is in g_line, the right cell is `right`.
 static void twoColumnEol(const char *right){
@@ -574,58 +536,58 @@ static void showLiveStatsAndSettings(const Statistics *stats, const Settings *se
 }
 
 // Bottom of the window: color legend on the left, keys on the right. Shown once per frame.
-static void showLegendAndKeys(void){
+static void showLegendAndKeys(){
     legendItem(STYLE_RUNNING, "Running");
-    twoColumnEol("[r] Screen   [s] Step");
+    twoColumnEol("[r] Screen    [s] Step");
 
     legendItem(STYLE_WAITING, "Waiting (RR)");
-    twoColumnEol("[p] Pause    [+/-] Speed");
+    twoColumnEol("[p] Pause     [+/-] Speed");
 
     legendItem(STYLE_HOLE, "Hole");
-    twoColumnEol("[q] Quit");
+    twoColumnEol("[Enter] Step  [q] Quit");
+}
+
+static void showHeaderBadge(const char *label, bool active){
+    bool header_visible = g_rows >= 2 && (g_term_rows <= 0 || g_rows <= g_term_rows - 1);
+
+    if(g_ansi && header_visible){
+        printf("\033" "7");
+        printf("\033[%dA\033[%dG", g_rows - 1, g_status_col);
+        if(active){ printf("%s%-6s%s", COLOR_STATUS, label, COLOR_RESET); }
+        else { printf("      "); }
+        printf("\033" "8");
+    } else if(active){
+        printf("\n%s\n", label);
+    }
+    fflush(stdout);
 }
 
 void terminalFrameEnd(const Statistics *stats, const Settings *settings){
     int junction = g_split + 2;
 
-    rawBorder(-1);                          // divider between the simulation and the bottom blocks
+    rawBorder(-1); // divider between the simulation and the bottom blocks
     showLiveStatsAndSettings(stats, settings);
     rawBorder(junction);
     showLegendAndKeys();
     rawBorder(junction);
 
-    if(g_refresh){ rawAppend("\033[J"); }  // erase whatever the previous frame left below
+    if(g_refresh){ rawAppend("\033[J"); } // erase whatever the previous frame left below
     fwrite(g_buf, 1, g_len, stdout);
     fflush(stdout);
+    showHeaderBadge("STEPS", g_last_step_mode);
 }
 
-/*
-Shows or hides "PAUSED" at the end of the SIMULATION line of the frame that is on screen.
-The cursor is below the frame, so it goes up to the header, writes, and comes back (save/restore).
-Without ANSI, or when the header already scrolled out of the window, a plain line is printed instead.
-*/
 static void showPaused(bool paused){
-    bool header_visible = g_rows >= 2 && (g_term_rows <= 0 || g_rows <= g_term_rows - 1);
-
-    if(g_ansi && header_visible){
-        printf("\033" "7");                       // save the cursor position
-        printf("\033[%dA\033[%dG", g_rows - 1, g_paused_col);
-        if(paused){ printf("%sPAUSED%s", COLOR_PAUSED, COLOR_RESET); }
-        else { printf("      "); }
-        printf("\033" "8");                       // restore the cursor position
-    } else if(paused){
-        printf("\nPAUSED\n");
-    }
-    fflush(stdout);
+    showHeaderBadge("PAUSED", paused);
 }
 
 // Control
 
 void terminalControlInit(TerminalControl *ctl){
+    g_ansi = terminalEnableAnsi();
     ctl->delay_ms = TERMINAL_DELAY_DEFAULT;
     ctl->step_mode = false;
-    ctl->refresh_mode = g_ansi && !ctl->refresh_mode;
-    g_ansi = terminalEnableAnsi();
+    ctl->refresh_mode = g_ansi;
 }
 
 static bool waitResume(TerminalControl *ctl){
@@ -661,12 +623,15 @@ TerminalAction terminalWaitNextTick(TerminalControl *ctl){
     terminalEnableRawMode();
 
     if(ctl->step_mode){
-        printf("[Enter] next cycle | s: automatic | q: exit > ");
-        fflush(stdout);
+        showHeaderBadge("STEPS", true);
         for(;;){
             int k = readKey();
             if(k == 'q' || k == 'Q'){ return TERMINAL_STOP; }
-            if(k == 's' || k == 'S'){ ctl->step_mode = false; break; }
+            if(k == 's' || k == 'S'){ 
+                ctl->step_mode = false; 
+                showHeaderBadge("STEPS", false);
+                break; 
+            }
             if(k == 'r' || k == 'R'){ ctl->refresh_mode = !ctl->refresh_mode; }
             if(k == '\n' || k == '\r'){ return TERMINAL_CONTINUE; }
         }
@@ -680,6 +645,7 @@ TerminalAction terminalWaitNextTick(TerminalControl *ctl){
                     return TERMINAL_STOP;
                 case 's': case 'S':
                     ctl->step_mode = true;
+                    showHeaderBadge("STEPS", true);
                     return TERMINAL_CONTINUE;
                 case 'p': case 'P':
                     if(!waitResume(ctl)){ return TERMINAL_STOP; }
@@ -733,8 +699,8 @@ static int askInt(const char *label, int current, int min, int max){
     char line[64];
 
     for(;;){
-        if(max == INT_MAX){ printf("%s (minimum %d, current %d): ", label, min, current); }
-        else { printf("%s [%d-%d] (current %d): ", label, min, max, current); }
+        if(max == INT_MAX){ printf("%s: ", label); }
+        else { printf("%s: ", label); }
         fflush(stdout);
 
         if(!readLine(line, sizeof line)){ return current; }
@@ -750,7 +716,7 @@ static int askMemorySize(int current){
     char line[64];
 
     for(;;){
-        printf("Memory size in MB (1, 4 u 8) (actual %d): ", current);
+        printf("Memory size: ");
         fflush(stdout);
 
         if(!readLine(line, sizeof line)){ return current; }
@@ -766,7 +732,7 @@ static FitAlgorithm askAlgorithm(FitAlgorithm current){
     char line[64];
 
     for(;;){
-        printf("Placement algorithm (1 = First Fit, 2 = Best Fit) (current %d): ", current == FIRST_FIT ? 1 : 2);
+        printf("Placement algorithm: ");
         fflush(stdout);
 
         if(!readLine(line, sizeof line)){ return current; }
@@ -779,17 +745,34 @@ static FitAlgorithm askAlgorithm(FitAlgorithm current){
     }
 }
 
+static void printConfigTable(const Settings *s, int max_mem_allowed){
+    printf("+-------------------------------------+----------------------+-----------------------+\n");
+    printf("| Parameter                           | Current              | Allowed               |\n");
+    printf("+-------------------------------------+----------------------+-----------------------+\n");
+    printf("| 1. Memory size (MB)                 | %-20d | 1, 4 or 8             |\n", s->memory_size);
+    printf("| 2. Max memory per process (KB)      | %-20d | 1 - %-17d |\n",
+           s->max_memory_process > max_mem_allowed ? max_mem_allowed : s->max_memory_process,
+           max_mem_allowed);
+    printf("| 3. System quantum (cycles)          | %-20d | 1 - %s               |\n", s->system_quantum, "any");
+    printf("| 4. Max quantum per process          | %-20d | 1 - %s               |\n", s->max_quantum_process, "any");
+    printf("| 5. Placement algorithm              | %-20s | 1=FirstFit 2=BestFit  |\n",
+           s->algorithm == BEST_FIT ? "Best-fit" : "First-fit");
+    printf("+-------------------------------------+----------------------+-----------------------+\n");
+    printf("(Press Enter to keep the current value)\n\n");
+    fflush(stdout);
+}
+
 bool terminalConfigure(Settings *settings){
-    printf("\n CONFIGURATION \n");
-    printf("(Enter keeps the current value)\n");
+    clearScreen(g_ansi);
+    printConfigTable(settings, settings->memory_size * 1024);
 
     int mem = askMemorySize(settings->memory_size);
 
     int max_kb = mem * 1024; // a process can't be bigger than the memory
     int current_p = settings->max_memory_process > max_kb ? max_kb : settings->max_memory_process;
-        int max_p = askInt("Maximum memory size per process (KB)", current_p, 1, max_kb);;
+    int max_p = askInt("Maximum memory size per process", current_p, 1, max_kb);;
 
-    int sys_q = askInt("System quantum (CPU cycles per process)", settings->system_quantum, 1, INT_MAX);
+    int sys_q = askInt("System quantum", settings->system_quantum, 1, INT_MAX);
     int max_q = askInt("Maximum processing quantum per process", settings->max_quantum_process, 1, INT_MAX);
     FitAlgorithm algorithm = askAlgorithm(settings->algorithm);
 
