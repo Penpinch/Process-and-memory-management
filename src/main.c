@@ -9,7 +9,7 @@
 #include "../headers/scheduler.h"
 #include "../headers/memory.h"
 #include "../headers/terminal.h"
-#include "../headers/stadistics.h"
+#include "../headers/statistics.h"
 
 int main(){
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);

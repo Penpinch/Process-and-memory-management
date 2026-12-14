@@ -7,7 +7,7 @@
 #include "../headers/queue.h"
 #include "../headers/scheduler.h"
 #include "../headers/memory.h"
-#include "../headers/stadistics.h"
+#include "../headers/statistics.h"
 
 #define TERMINAL_DELAY_DEFAULT 500   
 #define TERMINAL_DELAY_STEP 100   

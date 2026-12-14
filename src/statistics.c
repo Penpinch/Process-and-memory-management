@@ -1,4 +1,4 @@
-#include "../headers/stadistics.h"
+#include "../headers/statistics.h"
 
 #include <stdio.h>
 #include <string.h>
