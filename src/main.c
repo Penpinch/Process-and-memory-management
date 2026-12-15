@@ -115,7 +115,30 @@ int main(){
         statsRecordCycle(&stats, &memory, quantum_used_in_tick);
         terminalFrameEnd(&stats, &settings);
 
-        if (terminalWaitNextTick(&ctl) == TERMINAL_STOP) { break; }
+        TerminalAction action = terminalWaitNextTick(&ctl);
+        if (action == TERMINAL_STOP) { break; }
+        if (action == TERMINAL_NEW) {
+            Process *pending;
+            while ((pending = dequeue(&new_processes)) != NULL) { processDestroy(&pending); }
+            memoryDestroy(&memory);
+            schedulerDestroy(&scheduler);
+            resetCurrentPid();
+
+            if (!terminalConfigure(&settings)) {
+                printf("Invalid configuration: default values are being used\n");
+            }
+            if (!memoryInit(&memory, settings)) {
+                printf("There is not enough memory to start the simulation\n");
+                return 1;
+            }
+
+            schedulerInit(&scheduler, settings.system_quantum);
+            queueInit(&new_processes);
+            statsInit(&stats, (size_t)memory.total_kb);
+            system_tick = 1;
+            cycle = 1;
+            continue;
+        }
 
         system_tick += tick_advance;
         cycle++;

@@ -21,6 +21,7 @@
     static bool keyPressed(void){ return _kbhit() != 0; }
     static int  readKey(void){ return _getch(); }
     static void terminalEnableRawMode(void) {}
+    static void terminalDisableRawMode(void) {}
 
     #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
         #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
@@ -161,7 +162,7 @@ const char *resultToString(SchedulerResults sch_results){
 #define MEMORY_MAX_ROWS 4   // rows of blocks drawn per memory (keeps the screen height bounded)
 #define QUEUE_MAX_ROWS 2
 //#define FRAME_MIN_LINES 21  lines of a frame when every memory view and the queue use a single row
-#define FRAME_MIN_LINES 32  // lines of a frame when every memory view and the queue use a single row
+#define FRAME_MIN_LINES 33  // lines of a frame when every memory view and the queue use a single row
 #define REFRESH_MIN_ROWS (FRAME_MIN_LINES + 5) // smaller windows keep scrolling: an in-place frame would not fit
 #define INNER_MIN 52        // columns available inside the window frame
 #define INNER_MAX 114
@@ -185,6 +186,7 @@ static int g_term_rows = 0;
 static int g_status_col = 1;   // 1-based column where "PAUSED" is written
 static int g_split = 25;       // width of the left column (statistics / legend)
 static bool g_last_step_mode = false;
+static bool g_last_refresh_mode = false;
 
 // --- frame buffer (raw: no borders added)
 
@@ -314,8 +316,9 @@ void terminalFrameBegin(const TerminalControl *ctl, int cycle, FitAlgorithm algo
     if(g_inner > INNER_MAX){ g_inner = INNER_MAX; }
     g_split = g_inner / 2 - 1; // the right column gets the rest of the inner width
     g_term_rows = rows;
-    g_refresh = ctl->refresh_mode && g_ansi && (rows <= 0 || rows >= REFRESH_MIN_ROWS);
+    g_refresh = ctl->refresh_mode && g_ansi;
     g_last_step_mode = ctl->step_mode;
+    g_last_refresh_mode = ctl->refresh_mode;
     g_len = 0;
     g_line_len = 0;
     g_rows = 0;
@@ -538,16 +541,39 @@ static void showLiveStatsAndSettings(const Statistics *stats, const Settings *se
 // Bottom of the window: color legend on the left, keys on the right. Shown once per frame.
 static void showLegendAndKeys(){
     legendItem(STYLE_RUNNING, "Running");
-    twoColumnEol("[r] Screen    [s] Step");
+    twoColumnEol("[r]Screen [s]Step [n]New");
 
     legendItem(STYLE_WAITING, "Waiting (RR)");
-    twoColumnEol("[p] Pause     [+/-] Speed");
+    twoColumnEol("[p] Pause    [+/-] Speed");
 
     legendItem(STYLE_HOLE, "Hole");
-    twoColumnEol("[Enter] Step  [q] Quit");
+    twoColumnEol("[Enter] Step [q] Quit");
 }
 
 static void showHeaderBadge(const char *label, bool active){
+#ifdef _WIN32
+    if(g_ansi && g_rows >= 2){
+        HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+        CONSOLE_SCREEN_BUFFER_INFO info;
+        if(h != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(h, &info)){
+            COORD saved = info.dwCursorPosition;
+            SHORT target_y = saved.Y - (SHORT)(g_rows - 1);
+            if(target_y >= 0){
+                COORD target = { (SHORT)(g_status_col - 1), target_y };
+                SetConsoleCursorPosition(h, target);
+                if(active){ printf("%s%-6s%s", COLOR_STATUS, label, COLOR_RESET); }
+                else { printf("      "); }
+                fflush(stdout);
+                SetConsoleCursorPosition(h, saved);
+            }
+        }
+        return;
+    }
+    if(active){
+        printf("\n%s\n", label);
+        fflush(stdout);
+    }
+#else
     bool header_visible = g_rows >= 2 && (g_term_rows <= 0 || g_rows <= g_term_rows - 1);
 
     if(g_ansi && header_visible){
@@ -556,10 +582,11 @@ static void showHeaderBadge(const char *label, bool active){
         if(active){ printf("%s%-6s%s", COLOR_STATUS, label, COLOR_RESET); }
         else { printf("      "); }
         printf("\033" "8");
-    } else if(active){
+    } else if(active && !g_ansi){
         printf("\n%s\n", label);
     }
     fflush(stdout);
+#endif
 }
 
 void terminalFrameEnd(const Statistics *stats, const Settings *settings){
@@ -574,7 +601,8 @@ void terminalFrameEnd(const Statistics *stats, const Settings *settings){
     if(g_refresh){ rawAppend("\033[J"); } // erase whatever the previous frame left below
     fwrite(g_buf, 1, g_len, stdout);
     fflush(stdout);
-    showHeaderBadge("STEPS", g_last_step_mode);
+    if(g_last_step_mode){ showHeaderBadge("STEPS", true); }
+    else if(g_last_refresh_mode){ showHeaderBadge("SCREEN", true); }
 }
 
 static void showPaused(bool paused){
@@ -590,15 +618,20 @@ void terminalControlInit(TerminalControl *ctl){
     ctl->refresh_mode = g_ansi;
 }
 
-static bool waitResume(TerminalControl *ctl){
+static TerminalAction waitResume(TerminalControl *ctl){
     showPaused(true);
 
     for(;;){
         int k = readKey();
-        if(k == 'p' || k == 'P'){ showPaused(false); return true; }
-        if(k == 'q' || k == 'Q'){ return false; }
+        if(k == 'p' || k == 'P'){ showPaused(false); return TERMINAL_CONTINUE; }
+        if(k == 'q' || k == 'Q'){ return TERMINAL_STOP; }
+        if(k == 'n' || k == 'N'){ showPaused(false); return TERMINAL_NEW; }
         if(k == 's' || k == 'S'){ ctl->step_mode = !ctl->step_mode; }
-        if(k == 'r' || k == 'R'){ ctl->refresh_mode = g_ansi && !ctl->refresh_mode; }
+        if(k == 'r' || k == 'R'){
+            ctl->refresh_mode = g_ansi && !ctl->refresh_mode;
+            if(ctl->refresh_mode){ clearScreen(g_ansi); }
+            showPaused(true);
+        }
         if(k == '+'){
             ctl->delay_ms -= TERMINAL_DELAY_STEP;
             if(ctl->delay_ms < 0){ ctl->delay_ms = 0; }
@@ -615,7 +648,7 @@ KEYS:
   Enter (step-by-step mode) : next cycle
   s : toggles between step-by-step and automatic
   + : faster    - : slower
-  p : pause         q : end simulation
+  p : pause     n : new     q : end simulation
 */
 
 TerminalAction terminalWaitNextTick(TerminalControl *ctl){
@@ -627,12 +660,17 @@ TerminalAction terminalWaitNextTick(TerminalControl *ctl){
         for(;;){
             int k = readKey();
             if(k == 'q' || k == 'Q'){ return TERMINAL_STOP; }
+            if(k == 'n' || k == 'N'){ terminalDisableRawMode(); return TERMINAL_NEW; }
             if(k == 's' || k == 'S'){ 
                 ctl->step_mode = false; 
                 showHeaderBadge("STEPS", false);
+                if(ctl->refresh_mode){ showHeaderBadge("SCREEN", true); }
                 break; 
             }
-            if(k == 'r' || k == 'R'){ ctl->refresh_mode = !ctl->refresh_mode; }
+            if(k == 'r' || k == 'R'){
+                ctl->refresh_mode = g_ansi && !ctl->refresh_mode;
+                if(ctl->refresh_mode){ clearScreen(g_ansi); }
+            }
             if(k == '\n' || k == '\r'){ return TERMINAL_CONTINUE; }
         }
     }
@@ -643,15 +681,26 @@ TerminalAction terminalWaitNextTick(TerminalControl *ctl){
             switch(readKey()){
                 case 'q': case 'Q':
                     return TERMINAL_STOP;
+                case 'n': case 'N':
+                    terminalDisableRawMode();
+                    return TERMINAL_NEW;
                 case 's': case 'S':
                     ctl->step_mode = true;
                     showHeaderBadge("STEPS", true);
                     return TERMINAL_CONTINUE;
-                case 'p': case 'P':
-                    if(!waitResume(ctl)){ return TERMINAL_STOP; }
+                case 'p': case 'P': {
+                    TerminalAction act = waitResume(ctl);
+                    if(act != TERMINAL_CONTINUE){
+                        if(act == TERMINAL_NEW){ terminalDisableRawMode(); }
+                        return act;
+                    }
+                    if(ctl->refresh_mode){ showHeaderBadge("SCREEN", true); }
                     break;
+                }
                 case 'r': case 'R':
-                    ctl->refresh_mode = !ctl->refresh_mode;
+                    ctl->refresh_mode = g_ansi && !ctl->refresh_mode;
+                    if(ctl->refresh_mode){ clearScreen(g_ansi); }
+                    showHeaderBadge("SCREEN", ctl->refresh_mode);
                     break;
                 case '+':
                     ctl->delay_ms -= TERMINAL_DELAY_STEP;

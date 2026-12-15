@@ -19,7 +19,7 @@ typedef struct {
     bool refresh_mode; // true: redraw in the same place, false: preserve history
 } TerminalControl;
 
-typedef enum { TERMINAL_CONTINUE, TERMINAL_STOP } TerminalAction;
+typedef enum { TERMINAL_CONTINUE, TERMINAL_STOP, TERMINAL_NEW } TerminalAction;
 
 const char *resultToString(SchedulerResults sch_results);
 
