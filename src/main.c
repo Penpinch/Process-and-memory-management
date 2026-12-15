@@ -76,6 +76,7 @@ int main(){
         }
 
         terminalShowEntering(entering, placed);
+        terminalShowMemory(&memory, scheduler.current_process, false);
         terminalShowAttending(scheduler.current_process);
         terminalShowQueue(&scheduler.ready_queue);
 

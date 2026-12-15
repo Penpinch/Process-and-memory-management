@@ -126,7 +126,7 @@ void clearScreen(bool ansi){
         return;
     }
 #ifdef _WIN32
-    system("cls")
+    system("cls");
 #else
         printf("\n\n\n\n\n\n\n\n\n\n");
     fflush(stdout);
